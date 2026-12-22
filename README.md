@@ -108,7 +108,7 @@
 $repo = "$env:TEMP\prompt-optimizer-plus"
 $target = "$env:APPDATA\Codex++\user_scripts\prompt-optimizer-plus"
 
-git clone "https://github.com/{{GITHUB_USERNAME}}/prompt-optimizer-plus.git" $repo
+git clone "https://github.com/0sni0per7/prompt-optimizer-plus" $repo
 New-Item -ItemType Directory -Path $target -Force | Out-Null
 Copy-Item -Path "$repo\*" -Destination $target -Recurse -Force
 ```
