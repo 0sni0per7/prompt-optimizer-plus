@@ -1,0 +1,30 @@
+{
+  "name": "prompt-optimizer-plus",
+  "version": "2.2.0",
+  "private": true,
+  "type": "module",
+  "description": "面向 Codex++ 的安全提示词优化拓展：内嵌输入栏、Windows DPAPI 密钥保护、后台 HTTPS 请求代理与多面板实时同步。",
+  "author": "0sni0per7",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "check:renderer": "node --check renderer.js",
+    "check:backend": "node --check backend/main.mjs && node --check backend/settings-coordinator.mjs",
+    "test:security": "node backend/security-test.mjs",
+    "test:coordinator": "node tests/settings-coordinator.test.mjs",
+    "test:sync": "node tests/settings-sync.test.mjs",
+    "test": "npm run test:coordinator && npm run test:sync && npm run test:security"
+  },
+  "keywords": [
+    "codex-plus-plus",
+    "codexpp-extension",
+    "prompt-optimization",
+    "prompt-engineering",
+    "windows-dpapi",
+    "privacy",
+    "security"
+  ]
+}
+

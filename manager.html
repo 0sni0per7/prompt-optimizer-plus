@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Prompt Optimize 安全设置</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --panel: #f6f7f9;
+      --text: #17181b;
+      --muted: #676b73;
+      --border: #d9dce2;
+      --accent: #087f5b;
+      --danger: #b42318;
+      --warn: #8a4b08;
+    }
+    body.dark {
+      --bg: #18191c;
+      --panel: #22242a;
+      --text: #f2f3f5;
+      --muted: #a7abb4;
+      --border: #3a3d45;
+      --accent: #35c99a;
+      --danger: #ff7b72;
+      --warn: #f2b84b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    h2 { margin: 0 0 8px; font-size: 16px; }
+    p { margin: 0 0 12px; color: var(--muted); }
+    .notice {
+      margin: 12px 0;
+      padding: 10px 12px;
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+      border-radius: 10px;
+      background: var(--panel);
+      color: var(--text);
+    }
+    .warning {
+      border-color: color-mix(in srgb, var(--warn) 50%, var(--border));
+      color: var(--warn);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+    label.wide { grid-column: 1 / -1; }
+    input, select, textarea {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+    textarea { min-height: 108px; resize: vertical; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      background: var(--panel);
+      color: var(--text);
+      cursor: pointer;
+      font: inherit;
+    }
+    button.primary { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    button.danger { border-color: var(--danger); color: var(--danger); }
+    button:disabled { opacity: .55; cursor: default; }
+    #status { min-height: 20px; margin-top: 12px; color: var(--muted); }
+    #status.error { color: var(--danger); }
+    #status.ok { color: var(--accent); }
+    @media (max-width: 620px) {
+      .grid { grid-template-columns: 1fr; }
+      label.wide { grid-column: auto; }
+    }
+  </style>
+</head>
+<body>
+  <h2>Prompt Optimize 安全设置</h2>
+  <p>API Key 只在此沙箱面板中录入，并由 Codex++ 本机后台使用 Windows DPAPI（当前用户）加密保存。保存后主 Codex 页面无法再读回明文。</p>
+
+  <div id="keyState" class="notice">正在读取安全状态…</div>
+
+  <div class="grid">
+    <label>协议
+      <select id="protocol">
+        <option value="openai">OpenAI 兼容（Chat Completions）</option>
+        <option value="anthropic">Anthropic（Messages）</option>
+      </select>
+    </label>
+    <label>模型
+      <input id="model" type="text" spellcheck="false" autocomplete="off" />
+    </label>
+    <label class="wide">Base URL（仅 HTTPS）
+      <input id="baseUrl" type="url" spellcheck="false" autocomplete="off" />
+    </label>
+    <label class="wide">新的 API Key
+      <input id="apiKey" type="password" spellcheck="false" autocomplete="new-password" placeholder="留空表示保留现有密钥" />
+    </label>
+    <label>默认优化风格
+      <select id="style">
+        <option value="concise">简洁</option>
+        <option value="structured">结构化</option>
+        <option value="coding">编程</option>
+      </select>
+    </label>
+    <label class="wide">简洁风格 system prompt
+      <textarea id="promptConcise" spellcheck="false"></textarea>
+    </label>
+    <label class="wide">结构化风格 system prompt
+      <textarea id="promptStructured" spellcheck="false"></textarea>
+    </label>
+    <label class="wide">编程风格 system prompt
+      <textarea id="promptCoding" spellcheck="false"></textarea>
+    </label>
+  </div>
+
+  <div class="notice warning">
+    点击 ✨ 优化时，输入框全文会由本机后台直接通过 HTTPS 发送到你配置的 API 服务商。请求禁止重定向，也不会经 Codex 页面脚本转发或写入日志。
+  </div>
+
+  <div class="actions">
+    <button id="save" class="primary" type="button">保存设置</button>
+    <button id="clearKey" class="danger" type="button">仅清除已保存的 API Key</button>
+  </div>
+  <div id="status" role="status"></div>
+
+  <script>
+    const api = window.codexPlusManager;
+    const $ = (id) => document.getElementById(id);
+    const fields = {
+      protocol: $("protocol"),
+      baseUrl: $("baseUrl"),
+      model: $("model"),
+      style: $("style"),
+      concise: $("promptConcise"),
+      structured: $("promptStructured"),
+      coding: $("promptCoding"),
+    };
+    const DEFAULT_MODELS = {
+      openai: "gpt-4o-mini",
+      anthropic: "claude-haiku-4-5-20251001",
+    };
+    const DEFAULT_BASE_URLS = {
+      openai: "https://api.openai.com/v1",
+      anthropic: "https://api.anthropic.com",
+    };
+    let dirty = false;
+    let mutating = false;
+    let baseRevision = 0;
+    let sharedSnapshot = null;
+
+    function nonSensitiveSlice(settings) {
+      return {
+        protocol: settings.protocol,
+        baseUrl: settings.baseUrl,
+        model: settings.model,
+        style: settings.style,
+        systemPrompts: {
+          concise: settings.systemPrompts?.concise || "",
+          structured: settings.systemPrompts?.structured || "",
+          coding: settings.systemPrompts?.coding || "",
+        },
+      };
+    }
+
+    function sameNonSensitive(left, right) {
+      return JSON.stringify(nonSensitiveSlice(left)) === JSON.stringify(nonSensitiveSlice(right));
+    }
+
+    function setStatus(message, kind = "") {
+      const node = $("status");
+      node.textContent = message;
+      node.className = kind;
+    }
+
+    function updateKeyState(settings) {
+      $("apiKey").placeholder = settings.hasApiKey
+        ? "已安全保存；留空保持不变"
+        : "尚未保存密钥";
+      $("keyState").textContent = settings.hasApiKey
+        ? "API Key 已用 Windows DPAPI 加密保存。主 Codex 页面无法读取其明文。"
+        : "尚未保存 API Key。";
+      $("clearKey").disabled = !settings.hasApiKey;
+    }
+
+    function applySettings(settings, options = {}) {
+      fields.protocol.value = settings.protocol;
+      fields.baseUrl.value = settings.baseUrl;
+      fields.model.value = settings.model;
+      fields.style.value = settings.style;
+      fields.concise.value = settings.systemPrompts.concise;
+      fields.structured.value = settings.systemPrompts.structured;
+      fields.coding.value = settings.systemPrompts.coding;
+      if (!options.preserveSecretInput) $("apiKey").value = "";
+      updateKeyState(settings);
+      baseRevision = Number.isInteger(settings.revision) && settings.revision >= 0 ? settings.revision : 0;
+      sharedSnapshot = JSON.parse(JSON.stringify(settings));
+      dirty = false;
+    }
+
+    function collectSettings() {
+      const next = {
+        protocol: fields.protocol.value,
+        baseUrl: fields.baseUrl.value.trim(),
+        model: fields.model.value.trim(),
+        style: fields.style.value,
+        systemPrompts: {
+          concise: fields.concise.value,
+          structured: fields.structured.value,
+          coding: fields.coding.value,
+        },
+        expectedRevision: baseRevision,
+      };
+      const key = $("apiKey").value.trim();
+      $("apiKey").value = "";
+      if (key) next.apiKey = key;
+      return next;
+    }
+
+    function markDirty() {
+      dirty = true;
+      setStatus("有未保存修改。", "warn");
+    }
+
+    function applyExternalSettings(settings) {
+      if (mutating) return;
+      if (!dirty) {
+        applySettings(settings, { preserveSecretInput: true });
+        setStatus("已同步其他面板的设置更新。", "ok");
+        return;
+      }
+      if (sharedSnapshot && sameNonSensitive(sharedSnapshot, settings)) {
+        baseRevision = Number.isInteger(settings.revision) && settings.revision >= 0 ? settings.revision : 0;
+        updateKeyState(settings);
+        return;
+      }
+      sharedSnapshot = sharedSnapshot
+        ? { ...sharedSnapshot, hasApiKey: settings.hasApiKey }
+        : JSON.parse(JSON.stringify(settings));
+      setStatus("其他面板已更新设置；当前未保存修改已保留。请关闭并重新打开后再应用最新设置。", "warn");
+    }
+
+    async function refreshFromBackend() {
+      try {
+        const settings = await api.backend.call("getSettings", {});
+        applyExternalSettings(settings);
+      } catch (error) {
+        if (!mutating) {
+          setStatus(String(error?.message || error || "读取失败").slice(0, 300), "error");
+        }
+      }
+    }
+
+    async function save() {
+      $("save").disabled = true;
+      mutating = true;
+      setStatus("正在加密并保存…");
+      try {
+        const settings = await api.backend.call("saveSettings", collectSettings());
+        applySettings(settings);
+        setStatus("设置已保存。API Key 不会回传到页面。", "ok");
+      } catch (error) {
+        $("apiKey").value = "";
+        const message = String(error?.message || error || "保存失败").slice(0, 300);
+        setStatus(message, "error");
+      } finally {
+        mutating = false;
+        $("save").disabled = false;
+      }
+    }
+
+    async function clearKey() {
+      const previousDisabled = $("clearKey").disabled;
+      $("clearKey").disabled = true;
+      mutating = true;
+      setStatus("正在清除已保存的 API Key…");
+      try {
+        const settings = await api.backend.call("clearApiKey", {});
+        if (dirty) {
+          baseRevision = Number.isInteger(settings.revision) && settings.revision >= 0 ? settings.revision : 0;
+          $("apiKey").value = "";
+          updateKeyState(settings);
+        } else {
+          applySettings(settings);
+        }
+        setStatus("已清除已保存的 API Key。", "ok");
+      } catch (error) {
+        $("clearKey").disabled = previousDisabled;
+        setStatus(String(error?.message || error || "清除失败").slice(0, 300), "error");
+      } finally {
+        mutating = false;
+      }
+    }
+
+    $("save").addEventListener("click", save);
+    $("clearKey").addEventListener("click", clearKey);
+    Object.values(fields).forEach((control) => {
+      control.addEventListener("input", markDirty);
+      control.addEventListener("change", markDirty);
+    });
+    fields.protocol.addEventListener("change", () => {
+      const protocol = fields.protocol.value === "anthropic" ? "anthropic" : "openai";
+      const baseUrl = fields.baseUrl.value.trim();
+      if (
+        !baseUrl ||
+        baseUrl === DEFAULT_BASE_URLS.openai ||
+        baseUrl === DEFAULT_BASE_URLS.anthropic
+      ) {
+        fields.baseUrl.value = DEFAULT_BASE_URLS[protocol];
+      }
+      const model = fields.model.value.trim();
+      if (
+        !model ||
+        model === DEFAULT_MODELS.openai ||
+        model === DEFAULT_MODELS.anthropic
+      ) {
+        fields.model.value = DEFAULT_MODELS[protocol];
+      }
+    });
+    api.backend.on?.("settings-changed", applyExternalSettings);
+    window.addEventListener("focus", () => {
+      refreshFromBackend();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refreshFromBackend();
+    });
+
+    (async () => {
+      try {
+        const settings = await api.backend.call("getSettings", {});
+        applySettings(settings);
+      } catch (error) {
+        $("keyState").textContent = "读取安全设置失败。";
+        setStatus(String(error?.message || error || "读取失败").slice(0, 300), "error");
+      }
+    })();
+
+    Promise.resolve(api.theme?.()).then((theme) => {
+      document.body.classList.toggle("dark", theme === "dark");
+    }).catch(() => {});
+    api.onTheme?.((theme) => {
+      document.body.classList.toggle("dark", theme === "dark");
+    });
+  </script>
+</body>
+</html>
