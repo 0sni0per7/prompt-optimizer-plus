@@ -1,11 +1,11 @@
 # 提示词优化 优化版
 
-面向 [Codex++](https://github.com/BigPizzaV3/CodexPlusPlus) 的安全提示词优化拓展。它在 Codex 输入框中提供内嵌式“提示词优化”按钮，点击后调用你自行配置的外部模型优化当前草稿，再次点击可取消或还原原文。
+面向 [Codex++](https://github.com/BigPizzaV3/CodexPlusPlus) 的安全提示词优化拓展。它在 Codex 输入框中提供内嵌式“简洁 / 结构化 / 编程”三个风格按钮，点击后按对应风格调用你自行配置的外部模型优化当前草稿；再次点击可取消，完成后可还原原文。
 
 本项目是基于 **[Prompt Optimize](https://github.com/BigPizzaV3/CodexPlusPlusScriptMarket/blob/main/scripts/prompt-optimize.js)** 的衍生修改版。原版署名为 **Codex++ Community**，原项目及托管仓库属于 `BigPizzaV3` 维护的 Codex++ Script Market。本项目还参考了 [Meowv/prompt](https://github.com/Meowv/prompt) 的输入框内嵌布局和响应式交互方式。
 
 维护者：`0sni0per7`  
-当前版本：`2.2.0`
+当前版本：`2.3.3`
 
 ## 来源项目
 
@@ -50,7 +50,7 @@
 - **收紧网络边界**：只允许 HTTPS 和公网解析地址，拒绝 URL 中的用户名、密码、查询参数和片段，禁止 HTTP 重定向，限制响应体大小和请求时长。
 - **错误脱敏**：上游返回错误时，后台会移除 API Key、Bearer 认证信息和部分请求内容，再返回给界面。
 - **重做按钮布局**：原版通过 `position: fixed` 跟随模型选择器，可能遮挡输入区或消息内容。新版将按钮作为普通 Flex 子项嵌入 Codex 输入框底部操作栏，位于左侧工具组与右侧模型/发送组之间。
-- **增加响应式与辅助功能**：宽屏显示“✨ 提示词优化”，窄屏自动压缩为纯图标；使用原生 `disabled`、`aria-disabled`、`aria-busy`、`aria-label`、`hidden`、`inert` 和 `:focus-visible`。
+- **增加响应式与辅助功能**：三个风格按钮使用紧凑尺寸并随窗口宽度收缩；使用原生 `disabled`、`aria-disabled`、`aria-busy`、`aria-label`、`hidden`、`inert` 和 `:focus-visible`。
 - **空输入不占位**：空闲且草稿为空时隐藏整个按钮宿主；优化中保留取消入口；优化完成后显示“还原原文”状态。
 - **设置双界面与单一数据源**：对话框负责非敏感参数，Codex++ 管理器同时管理非敏感参数和 API Key；两处最终写入同一个后台加密设置文件。
 - **增加实时同步**：后台成功保存或清除密钥后广播 `settings-changed`，广播内容仅包含非敏感参数、`hasApiKey` 和修订号，不包含 API Key。
@@ -83,10 +83,10 @@
 
 ## 主要功能
 
-- 在 Codex 输入框底部直接嵌入“✨ 提示词优化”按钮。
+- 在 Codex 输入框底部直接嵌入“简洁 / 结构化 / 编程”三个风格按钮。
 - 支持 OpenAI 兼容 Chat Completions 与 Anthropic Messages。
 - 支持简洁、结构化、编程三种优化风格。
-- 支持取消请求、还原原文和右键打开非敏感设置。
+- 支持取消请求、绿色还原态、持久化风格选择和右键打开非敏感设置。
 - API Key 由 Windows DPAPI 加密保存。
 - 主页面不能读回 API Key。
 - 两处设置通过同一后台状态实时同步，并阻止并发旧页面覆盖新值。
@@ -120,9 +120,10 @@ Copy-Item -Path "$repo\*" -Destination $target -Recurse -Force
 1. 打开 **Codex++ 管理器 → 本地拓展**。
 2. 在 **提示词优化 优化版** 的更多操作中选择 **打开面板**。
 3. 配置协议、Base URL、模型和 API Key 后保存。
-4. 返回 Codex 输入框，输入提示词后点击内嵌的 **✨ 提示词优化**。
-5. 优化过程中再次点击可取消；完成后点击“还原原文”可恢复输入。
-6. 右键 ✨ 可以打开非敏感参数对话框。API Key 仅在 Codex++ 管理器安全面板中维护。
+4. 返回 Codex 输入框，输入提示词后点击内嵌的 **简洁 / 结构化 / 编程** 按钮。
+5. 优化过程中再次点击当前按钮可取消；完成后按钮变为绿色“还原原文”，点击可恢复输入。
+6. 再次选择其他风格时始终以优化前的原文为基础，不会叠加第一次结果。
+7. 右键任意风格按钮可以打开非敏感参数对话框。API Key 仅在 Codex++ 管理器安全面板中维护。
 
 ## 安全边界
 

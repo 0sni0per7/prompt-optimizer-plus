@@ -1,10 +1,10 @@
 codexPlus.extension((ctx) => {
-  const SCRIPT_VERSION = "2.2.0-secure";
+  const SCRIPT_VERSION = "2.3.3-secure";
   // Keep the published script version separate from the locally loaded DOM
   // owner. A cached legacy instance must not be able to remove this revision's
   // button or its styles during a later reinjection.
-  const INSTANCE_REVISION = "secure-v2-2-0";
-  const OWNER_TOKEN = "secure-v2-2-0";
+  const INSTANCE_REVISION = "secure-v2-3-3";
+  const OWNER_TOKEN = "secure-v2-3-3";
   const GLOBAL_API_SLOT = "__codexPlusPromptOptimize";
   const MARKET_ID = "secure-prompt-optimize";
   const STYLE_ID = `codex-plus-prompt-optimize-style-${OWNER_TOKEN}`;
@@ -26,6 +26,14 @@ codexPlus.extension((ctx) => {
   const TEMPERATURE = 0.3;
   const MAX_TOKENS = 4096;
   const DEBUG_PREFIX = "[prompt-optimize]";
+  const STYLE_PRESETS = Object.freeze([
+    { id: "concise", label: "简洁", busyLabel: "简洁中…" },
+    { id: "structured", label: "结构化", busyLabel: "结构化中…" },
+    { id: "coding", label: "编程", busyLabel: "编程中…" },
+  ]);
+  function normalizeStyleId(value) {
+    return value === "concise" || value === "coding" || value === "structured" ? value : "structured";
+  }
   // Live Codex shows labels like "5.6 Sol 中", not only gpt-* ids.
   const MODEL_NAME_RE =
     /^(gpt|o[1-9]|codex|claude|gemini|deepseek|qwen|kimi|moonshot|mistral|llama|sonnet|opus|haiku|chatgpt|sol)[a-z0-9._+ -]*$/i;
@@ -125,14 +133,19 @@ codexPlus.extension((ctx) => {
     inputListeners: new Map(),
     disposed: false,
     loading: false,
+    starting: false,
+    persistingStyle: false,
+    pendingStyle: null,
+    activeStyle: null,
     abort: null,
     bridgePathUnsupported: false,
     settingsUnsubscribe: null,
-    lastWrittenText: null,
+    writingComposer: false,
+    restoring: false,
     writeToken: 0,
   };
 
-  /** @type {Record<string, {originalText: string|null, optimizedText: string|null, mode: "idle"|"optimized"}>} */
+  /** @type {Record<string, {originalText: string|null, optimizedText: string|null, optimizedStyle: string|null, mode: "idle"|"optimized"}>} */
   const threadState = Object.create(null);
 
   function defaultSettings() {
@@ -215,7 +228,6 @@ codexPlus.extension((ctx) => {
     panel.controls.protocol.value = settings.protocol;
     panel.controls.baseUrl.value = settings.baseUrl;
     panel.controls.model.value = settings.model;
-    panel.controls.style.value = settings.style;
     panel.controls.concise.value = settings.systemPrompts.concise;
     panel.controls.structured.value = settings.systemPrompts.structured;
     panel.controls.coding.value = settings.systemPrompts.coding;
@@ -339,6 +351,25 @@ codexPlus.extension((ctx) => {
 
   function normalizeText(value) {
     return String(value ?? "").replace(/\r\n/g, "\n");
+  }
+
+  function comparableComposerText(value) {
+    return normalizeText(value)
+      .normalize("NFC")
+      .replace(/\u00a0/g, " ")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  function composerWriteMatches(actual, expected) {
+    const actualText = normalizeText(actual);
+    const expectedText = normalizeText(expected);
+    if (actualText === expectedText || actualText.trimEnd() === expectedText.trimEnd()) return true;
+    // ProseMirror can normalize line endings, spacing and blank lines while
+    // committing the same content. Whitespace-only representation
+    // changes must not turn a successful write into a clipboard fallback.
+    return comparableComposerText(actualText) === comparableComposerText(expectedText);
   }
 
   function collapseWs(value) {
@@ -1131,20 +1162,22 @@ codexPlus.extension((ctx) => {
     return null;
   }
 
-  function mountEmbeddedControl(host, button) {
+  function mountEmbeddedControl(host, buttons) {
     const target = findEmbeddedMountTarget();
     if (!target) {
       host.remove();
-      button.remove();
+      buttons.forEach((button) => button.remove());
       runtime.anchor = null;
       return false;
     }
-    if (button.parentElement !== host) host.appendChild(button);
+    buttons.forEach((button) => {
+      if (button.parentElement !== host) host.appendChild(button);
+      if (button.dataset.placement !== target.placement) button.dataset.placement = target.placement;
+    });
     if (host.parentElement !== target.container || (target.before && host.nextSibling !== target.before)) {
       target.container.insertBefore(host, target.before || null);
     }
     if (host.dataset.placement !== target.placement) host.dataset.placement = target.placement;
-    if (button.dataset.placement !== target.placement) button.dataset.placement = target.placement;
     runtime.anchor = null;
     const compact = target.container.clientWidth > 0 && target.container.clientWidth < 690;
     if (host.dataset.compact !== String(compact)) host.dataset.compact = String(compact);
@@ -1327,30 +1360,49 @@ codexPlus.extension((ctx) => {
     });
   }
 
+  async function verifyComposerWrite(result) {
+    let lastVerified = "";
+    // A single two-frame check is too early: after a previous optimization,
+    // ProseMirror may replace the editor node and settle on later frames.
+    // Poll briefly so delayed reconciliation is not reported as a failed write.
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await afterEditorPaint();
+      if (result.token !== runtime.writeToken) {
+        return { ok: false, reason: "write-superseded", verified: lastVerified };
+      }
+      const liveInput = findComposerInput();
+      const verificationInput =
+        liveInput instanceof HTMLElement && liveInput.isConnected
+          ? liveInput
+          : result.input instanceof HTMLElement && result.input.isConnected
+            ? result.input
+            : null;
+      if (verificationInput) {
+        const verified = normalizeText(readComposerText(verificationInput));
+        if (composerWriteMatches(verified, result.next)) {
+          return {
+            ok: true,
+            verified: true,
+            normalized: verified !== result.next,
+            inputReplaced: verificationInput !== result.input,
+          };
+        }
+        lastVerified = verified;
+      }
+      if (attempt < 7) {
+        await new Promise((resolve) => window.setTimeout(resolve, 40));
+      }
+    }
+    return { ok: false, reason: lastVerified ? "write-mismatch" : "editor-changed", verified: lastVerified };
+  }
+
   async function writeComposerTextWithFallback(text, input = findComposerInput()) {
     const result = writeComposerText(text, input);
     if (result.ok) {
-      await afterEditorPaint();
-      // ProseMirror may replace the editor node after dispatching input. Keep
-      // verifying the active composer instead of treating that reconciliation
-      // as a failed write.
-      const verificationInput =
-        result.token === runtime.writeToken && result.input.isConnected
-          ? result.input
-          : result.token === runtime.writeToken
-            ? findComposerInput()
-            : null;
-      if (verificationInput instanceof HTMLElement && verificationInput.isConnected) {
-        const verified = normalizeText(readComposerText(verificationInput));
-        if (verified === result.next || verified.trimEnd() === result.next.trimEnd()) {
-          runtime.lastWrittenText = verified;
-          return { ok: true, verified: true, normalized: verified !== result.next, inputReplaced: verificationInput !== result.input };
-        }
-        result.reason = "write-mismatch";
-        result.verified = verified;
-      } else {
-        result.reason = "editor-changed";
-      }
+      const verification = await verifyComposerWrite(result);
+      if (verification.ok) return verification;
+      result.reason = verification.reason;
+      result.verified = verification.verified;
     }
     try {
       await navigator.clipboard.writeText(normalizeText(text));
@@ -1404,7 +1456,7 @@ codexPlus.extension((ctx) => {
   function getThreadState(threadId = readActiveConversationId()) {
     const key = threadId || DRAFT_THREAD_ID;
     if (!threadState[key]) {
-      threadState[key] = { originalText: null, optimizedText: null, mode: "idle" };
+      threadState[key] = { originalText: null, optimizedText: null, optimizedStyle: null, mode: "idle" };
     }
     return threadState[key];
   }
@@ -1413,6 +1465,7 @@ codexPlus.extension((ctx) => {
     const state = getThreadState(threadId);
     state.originalText = null;
     state.optimizedText = null;
+    state.optimizedStyle = null;
     state.mode = "idle";
   }
 
@@ -1429,12 +1482,11 @@ codexPlus.extension((ctx) => {
       [${HOST_ATTR}] {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
+        gap: 2px;
         flex: 0 0 auto;
         min-width: 0;
         max-width: 100%;
         margin: 0 4px 0 2px;
-        overflow: hidden;
         align-self: center;
       }
       [${HOST_ATTR}][hidden] {
@@ -1444,23 +1496,26 @@ codexPlus.extension((ctx) => {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 5px;
+        gap: 3px;
         width: auto;
-        max-width: 132px;
-        min-width: 28px;
-        height: 28px;
+        min-width: 32px;
+        max-width: 92px;
+        height: 26px;
         margin: 0;
-        padding: 0 8px;
-        border-radius: 8px;
+        padding: 0 6px;
+        border-radius: 7px;
         border: 1px solid transparent;
         background: transparent;
         color: var(--codex-plus-text, #e4e4e7);
-        font: 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+        font: 11.5px/1.15 system-ui, -apple-system, "Segoe UI", sans-serif;
         line-height: 1;
         cursor: pointer;
         user-select: none;
         white-space: nowrap;
         transition: background .15s ease, border-color .15s ease, color .15s ease, opacity .15s ease, transform .1s ease;
+      }
+      [${BUTTON_ATTR}][hidden] {
+        display: none !important;
       }
       [${BUTTON_ATTR}]:hover {
         background: color-mix(in srgb, currentColor 8%, transparent);
@@ -1478,6 +1533,10 @@ codexPlus.extension((ctx) => {
         opacity: .4;
         cursor: default;
       }
+      [${BUTTON_ATTR}][data-selected="true"] {
+        background: color-mix(in srgb, currentColor 6%, transparent);
+        border-color: var(--codex-plus-border, rgba(255,255,255,.16));
+      }
       [${BUTTON_ATTR}][data-state="optimized"] {
         background: rgba(16,163,127,.22);
         border-color: #10a37f;
@@ -1486,6 +1545,8 @@ codexPlus.extension((ctx) => {
       [${BUTTON_ATTR}][data-state="loading"] {
         opacity: 1;
         cursor: pointer;
+        border-color: color-mix(in srgb, currentColor 22%, transparent);
+        background: color-mix(in srgb, currentColor 6%, transparent);
       }
       [${BUTTON_ATTR}][data-state="loading"] .cpo-icon {
         display: inline-block;
@@ -1498,36 +1559,44 @@ codexPlus.extension((ctx) => {
         justify-content: center;
         transform-origin: center;
       }
+      [${BUTTON_ATTR}] .cpo-icon:empty {
+        display: none;
+      }
       [${BUTTON_ATTR}] .cpo-label {
         min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      [${HOST_ATTR}][data-compact="true"] [${BUTTON_ATTR}] {
-        width: 28px;
-        padding: 0;
+      [${HOST_ATTR}][data-compact="true"] {
+        gap: 1px;
+        margin-inline: 0 2px;
       }
-      [${HOST_ATTR}][data-compact="true"] .cpo-label {
-        display: none;
+      [${HOST_ATTR}][data-compact="true"] [${BUTTON_ATTR}] {
+        min-width: 28px;
+        max-width: 82px;
+        height: 24px;
+        padding-inline: 4px;
+        font-size: 10.5px;
       }
       @media (max-width: 760px) {
-        [${BUTTON_ATTR}] {
-          width: 28px;
-          padding: 0;
+        [${HOST_ATTR}] {
+          gap: 1px;
         }
-        [${BUTTON_ATTR}] .cpo-label {
-          display: none;
+        [${BUTTON_ATTR}] {
+          min-width: 28px;
+          height: 24px;
+          padding-inline: 4px;
+          font-size: 10.5px;
         }
       }
       @media (max-width: 480px) {
-        [${HOST_ATTR}] {
-          margin-inline: 0 2px;
-        }
         [${BUTTON_ATTR}] {
-          width: 26px;
           min-width: 26px;
-          height: 26px;
+          max-width: 74px;
+          height: 23px;
+          padding-inline: 3px;
+          font-size: 10px;
         }
       }
       @keyframes cpo-spin-${OWNER_TOKEN} {
@@ -1698,33 +1767,23 @@ codexPlus.extension((ctx) => {
     }, duration);
   }
 
-  function buttonTitle(state) {
-    if (state === "loading") return "优化中… 点击取消";
-    if (state === "optimized") return "点击还原原文（右键打开设置）";
-    return "点击优化提示词（右键打开设置）";
+  function buttonTitle(visualState, preset) {
+    if (visualState === "loading") return `正在按「${preset.label}」风格优化，点击取消`;
+    if (visualState === "optimized") return "点击还原优化前的原文（右键打开设置）";
+    return `用「${preset.label}」风格优化提示词（右键打开设置）`;
   }
 
-  function currentButtonState() {
-    if (runtime.loading) return "loading";
+  function currentButtonState(styleId) {
+    if (runtime.loading) return styleId === runtime.activeStyle ? "loading" : "idle";
     const state = getThreadState();
-    if (state.mode === "optimized") return "optimized";
+    if (state.mode === "optimized" && state.optimizedStyle === styleId) return "optimized";
     return "idle";
   }
 
-  function refreshButtonAppearance(button = document.querySelector(`[${BUTTON_ATTR}]`)) {
-    if (!(button instanceof HTMLElement)) return;
-    const state = currentButtonState();
-    const title = buttonTitle(state);
-    if (button.dataset.state !== state) button.dataset.state = state;
-    if (button.getAttribute("title") !== title) button.setAttribute("title", title);
-    if (button.getAttribute("aria-label") !== title) button.setAttribute("aria-label", title);
-    const icon = button.querySelector(".cpo-icon");
-    const iconText = state === "loading" ? "⟳" : "✨";
-    if (icon && icon.textContent !== iconText) icon.textContent = iconText;
-    const label = button.querySelector(".cpo-label");
-    const labelText = state === "loading" ? "优化中…" : state === "optimized" ? "还原原文" : "提示词优化";
-    if (label && label.textContent !== labelText) label.textContent = labelText;
-
+  function refreshButtonAppearance(buttons = document.querySelectorAll(`[${BUTTON_ATTR}]`)) {
+    const list = buttons instanceof Element ? [buttons] : Array.from(buttons || []);
+    if (!list.length) return;
+    const thread = getThreadState();
     const input = findComposerInput();
     const hasInput = input instanceof HTMLElement;
     const writable =
@@ -1733,27 +1792,70 @@ codexPlus.extension((ctx) => {
       input.getAttribute("aria-disabled") !== "true" &&
       !input.closest("[inert]");
     const hasText = hasInput && !!normalizeText(readComposerText(input)).trim();
-    const hidden = state === "idle" && (!hasText || !writable);
-    const disabled = state === "idle" && (!hasInput || !hasText || !writable);
-    const host = button.parentElement;
-    if (host instanceof HTMLElement && host.hasAttribute(HOST_ATTR)) {
-      host.hidden = hidden;
-      host.inert = hidden;
-      host.setAttribute("aria-hidden", String(hidden));
+    const hasOptimizedResult = thread.mode === "optimized" && thread.originalText != null;
+    const hostHidden = runtime.loading ? false : !hasOptimizedResult && (!hasText || !writable);
+    const hostDisabled = !hasInput || !writable || (!hasOptimizedResult && !hasText);
+
+    for (const button of list) {
+      if (!(button instanceof HTMLElement)) continue;
+      const preset = STYLE_PRESETS.find((item) => item.id === button.dataset.style) || STYLE_PRESETS[1];
+      const visualState = currentButtonState(preset.id);
+      const title = buttonTitle(visualState, preset);
+      const selectedStyle = runtime.pendingStyle || settingsCache.style;
+      const selected = selectedStyle === preset.id;
+      button.hidden = runtime.loading && preset.id !== runtime.activeStyle;
+      if (button.dataset.state !== visualState) button.dataset.state = visualState;
+      if (button.dataset.selected !== String(selected)) button.dataset.selected = String(selected);
+      if (button.getAttribute("title") !== title) button.setAttribute("title", title);
+      if (button.getAttribute("aria-label") !== title) button.setAttribute("aria-label", title);
+      const icon = button.querySelector(".cpo-icon");
+      const iconText = visualState === "loading" ? "⟳" : visualState === "optimized" ? "↺" : "";
+      if (icon && icon.textContent !== iconText) icon.textContent = iconText;
+      const label = button.querySelector(".cpo-label");
+      const labelText =
+        visualState === "loading" ? preset.busyLabel : visualState === "optimized" ? "还原原文" : preset.label;
+      if (label && label.textContent !== labelText) label.textContent = labelText;
+      const pressed = visualState === "optimized" || selected;
+      if (button.getAttribute("aria-pressed") !== String(pressed)) {
+        button.setAttribute("aria-pressed", String(pressed));
+      }
+      const actionDisabled =
+        runtime.restoring
+          ? true
+          : visualState === "loading"
+            ? false
+            : visualState === "optimized"
+              ? !writable
+              : hostDisabled;
+      button.disabled = actionDisabled;
+      button.setAttribute("aria-disabled", String(actionDisabled));
+      button.setAttribute("aria-busy", String(visualState === "loading"));
     }
-    button.disabled = disabled;
-    button.setAttribute("aria-disabled", String(disabled));
-    button.setAttribute("aria-busy", String(state === "loading"));
+
+    const host = list[0] instanceof HTMLElement ? list[0].parentElement : null;
+    if (host instanceof HTMLElement && host.hasAttribute(HOST_ATTR)) {
+      host.hidden = hostHidden;
+      host.inert = hostHidden;
+      host.setAttribute("aria-hidden", String(hostHidden));
+    }
   }
 
-  function createButton() {
+  function createButton(preset) {
     const button = document.createElement("button");
     button.type = "button";
     button.setAttribute(BUTTON_ATTR, "true");
     button.setAttribute("data-codex-plus-ext", MARKET_ID);
     button.dataset.version = SCRIPT_VERSION;
     button.dataset.owner = OWNER_TOKEN;
-    button.innerHTML = `<span class="cpo-icon" aria-hidden="true">✨</span><span class="cpo-label" aria-hidden="true">提示词优化</span>`;
+    button.dataset.style = preset.id;
+    const icon = document.createElement("span");
+    icon.className = "cpo-icon";
+    icon.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "cpo-label";
+    label.setAttribute("aria-hidden", "true");
+    label.textContent = preset.label;
+    button.append(icon, label);
     button.addEventListener("click", onButtonClick);
     button.addEventListener("contextmenu", onButtonContextMenu);
     refreshButtonAppearance(button);
@@ -1763,17 +1865,28 @@ codexPlus.extension((ctx) => {
   function ensureSparkleButton() {
     if (runtime.disposed) return;
     const host = ensureEmbeddedHost();
-    let button = document.querySelector(`[${BUTTON_ATTR}]`);
-    if (!(button instanceof HTMLElement) || button.dataset.version !== SCRIPT_VERSION || button.dataset.owner !== OWNER_TOKEN) {
-      button?.remove();
-      button = createButton();
+    let buttons = Array.from(document.querySelectorAll(`[${BUTTON_ATTR}]`));
+    const valid =
+      buttons.length === STYLE_PRESETS.length &&
+      STYLE_PRESETS.every((preset) =>
+        buttons.some(
+          (button) =>
+            button.dataset.style === preset.id &&
+            button.dataset.version === SCRIPT_VERSION &&
+            button.dataset.owner === OWNER_TOKEN,
+        ),
+      );
+    if (!valid) {
+      buttons.forEach((button) => button.remove());
+      buttons = STYLE_PRESETS.map((preset) => createButton(preset));
     }
-    if (!mountEmbeddedControl(host, button)) return;
-    refreshButtonAppearance(button);
+    if (!mountEmbeddedControl(host, buttons)) return;
+    refreshButtonAppearance(buttons);
     bindComposerInputWatch();
     debugLog("placement=embedded", {
       hostParent: host.parentElement?.getAttribute("data-ds-part") || host.parentElement?.className || "",
       compact: host.dataset.compact,
+      styles: buttons.map((button) => button.dataset.style),
       input: !!findComposerInput(),
     });
   }
@@ -1787,8 +1900,8 @@ codexPlus.extension((ctx) => {
     const input = findComposerInput();
     if (!(input instanceof HTMLElement)) return;
     if (runtime.inputListeners.has(input)) return;
-    const onEdit = () => {
-      maybeDetachOnEdit(input);
+    const onEdit = (event) => {
+      maybeDetachOnEdit(input, event);
       refreshButtonAppearance();
     };
     runtime.inputListeners.set(input, onEdit);
@@ -1796,17 +1909,17 @@ codexPlus.extension((ctx) => {
     input.addEventListener("change", onEdit);
   }
 
-  function maybeDetachOnEdit(input = findComposerInput()) {
-    if (runtime.loading) return;
+  function maybeDetachOnEdit(input = findComposerInput(), event = null) {
+    // Extension writes emit synthetic input/change events through ProseMirror.
+    // They must not invalidate the result state after the request completes.
+    if (runtime.loading || runtime.writingComposer || runtime.restoring) return;
+    if (event && event.isTrusted === false) return;
     const threadId = readActiveConversationId();
     const state = getThreadState(threadId);
     if (state.mode !== "optimized") return;
     const current = normalizeText(readComposerText(input));
-    if (runtime.lastWrittenText != null && current === normalizeText(runtime.lastWrittenText)) return;
     if (state.optimizedText != null && current === normalizeText(state.optimizedText)) return;
-    // User edited away from optimized text → detach.
     clearThreadOptimized(threadId);
-    runtime.lastWrittenText = null;
     refreshButtonAppearance();
   }
 
@@ -1820,7 +1933,7 @@ codexPlus.extension((ctx) => {
     }
   }
 
-  async function optimizePrompt(userText, _settings, signal) {
+  async function optimizePrompt(userText, settings, signal) {
     const jobId = secureJobId();
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -1864,7 +1977,7 @@ codexPlus.extension((ctx) => {
       }
       signal?.addEventListener?.("abort", onAbort, { once: true });
       startSent = true;
-      ctx.backend.call("startOptimize", { jobId, text: userText }).catch((error) => {
+      ctx.backend.call("startOptimize", { jobId, text: userText, style: normalizeStyleId(settings?.style) }).catch((error) => {
         finish(reject, error instanceof Error ? error : new Error(String(error || "优化失败")));
       });
     });
@@ -1896,103 +2009,136 @@ codexPlus.extension((ctx) => {
     };
   }
 
-  async function runOptimize() {
-    await settingsReady;
-    const settings = loadSettings();
-    if (!isConfigured(settings)) {
-      showToast("请先在 Codex++ 管理器的安全设置面板保存 API Key", "warn");
-      openSettingsPanel();
-      return;
-    }
-    const input = findComposerInput();
-    const original = normalizeText(readComposerText(input));
-    if (!original.trim()) {
-      showToast("请先输入内容", "warn");
-      return;
-    }
-
-    const threadId = readActiveConversationId();
-    const controller = new AbortController();
-    let userCancelled = false;
-    const timeout = withTimeoutSignal(controller.signal, REQUEST_TIMEOUT_MS);
-    runtime.abort = {
-      abort() {
-        userCancelled = true;
-        try {
-          controller.abort();
-        } catch (_) {
-          /* ignore */
-        }
-      },
-    };
-    runtime.loading = true;
-    refreshButtonAppearance();
-    showToast("正在优化，可再次点击取消", "info");
-    const slowNoticeTimer = window.setTimeout(() => {
-      if (runtime.loading) showToast("仍在等待模型响应，可再次点击取消", "info");
-    }, SLOW_REQUEST_NOTICE_MS);
-    const verySlowNoticeTimer = window.setTimeout(() => {
-      if (runtime.loading) showToast("模型响应较慢，仍可再次点击取消", "info");
-    }, VERY_SLOW_REQUEST_NOTICE_MS);
-    const longRequestNoticeTimer = window.setTimeout(() => {
-      if (runtime.loading) showToast("请求仍未完成，正在等待上游返回", "info");
-    }, LONG_REQUEST_NOTICE_MS);
-
+  async function runOptimize(requestedStyle) {
+    if (runtime.loading || runtime.starting) return;
+    runtime.starting = true;
+    const styleId = normalizeStyleId(requestedStyle);
+    const preset = STYLE_PRESETS.find((item) => item.id === styleId) || STYLE_PRESETS[1];
     try {
-      const optimized = await optimizePrompt(original, settings, timeout.signal);
-      if (!optimized.trim()) throw new Error("模型返回为空");
-      const activeInput = findComposerInput();
-      if (readActiveConversationId() !== threadId || activeInput !== input || !input?.isConnected) {
-        showToast("对话已切换，优化结果未写入", "warn");
+      await settingsReady;
+      const settings = loadSettings();
+      if (!isConfigured(settings)) {
+        showToast("请先在 Codex++ 管理器的安全设置面板保存 API Key", "warn");
+        openSettingsPanel();
         return;
       }
-      if (normalizeText(readComposerText(input)) !== original) {
-        showToast("输入内容已变化，优化结果未覆盖", "warn");
+      const input = findComposerInput();
+      const textBefore = normalizeText(readComposerText(input));
+      if (!textBefore.trim()) {
+        showToast("请先输入内容", "warn");
         return;
       }
-      if (optimized === original) {
-        showToast("优化结果与原文相同", "info");
-      }
-      const writeResult = await writeComposerTextWithFallback(optimized, input);
-      if (writeResult.ok) {
-        const state = getThreadState(threadId);
-        state.originalText = original;
-        state.optimizedText = normalizeText(readComposerText(input)) || optimized;
-        state.mode = "optimized";
-        showToast("已优化，再次点击可还原", "ok");
-      }
-    } catch (error) {
-      if (userCancelled) {
-        showToast("已取消本次优化，原输入未改动", "info");
-      } else if (timeout.didTimeout() || error?.name === "AbortError") {
-        showToast("优化超时", "error");
-      } else {
-        const message = collapseWs(error?.message || String(error) || "优化失败");
-        showToast(message.slice(0, 160) || "优化失败", "error");
+
+      const threadId = readActiveConversationId();
+      const priorThread = getThreadState(threadId);
+      const refiningExisting =
+        priorThread.mode === "optimized" &&
+        priorThread.originalText != null &&
+        textBefore === priorThread.optimizedText;
+      const sourceText = refiningExisting ? priorThread.originalText : textBefore;
+      const controller = new AbortController();
+      let userCancelled = false;
+      const timeout = withTimeoutSignal(controller.signal, REQUEST_TIMEOUT_MS);
+      runtime.abort = {
+        abort() {
+          userCancelled = true;
+          try {
+            controller.abort();
+          } catch (_) {
+            /* ignore */
+          }
+        },
+      };
+      runtime.loading = true;
+      runtime.activeStyle = styleId;
+      refreshButtonAppearance();
+      showToast(`正在按「${preset.label}」风格优化，可再次点击取消`, "info");
+      const slowNoticeTimer = window.setTimeout(() => {
+        if (runtime.loading) showToast("仍在等待模型响应，可再次点击取消", "info");
+      }, SLOW_REQUEST_NOTICE_MS);
+      const verySlowNoticeTimer = window.setTimeout(() => {
+        if (runtime.loading) showToast("模型响应较慢，仍可再次点击取消", "info");
+      }, VERY_SLOW_REQUEST_NOTICE_MS);
+      const longRequestNoticeTimer = window.setTimeout(() => {
+        if (runtime.loading) showToast("请求仍未完成，正在等待上游返回", "info");
+      }, LONG_REQUEST_NOTICE_MS);
+
+      try {
+        const optimized = await optimizePrompt(sourceText, { ...settings, style: styleId }, timeout.signal);
+        if (!optimized.trim()) throw new Error("模型返回为空");
+        // Codex can replace the ProseMirror node while a request is pending.
+        // Verify the conversation and live text instead of node identity.
+        const activeInput = findComposerInput();
+        if (readActiveConversationId() !== threadId || !(activeInput instanceof HTMLElement) || !activeInput.isConnected) {
+          showToast("对话已切换，优化结果未写入", "warn");
+          return;
+        }
+        if (normalizeText(readComposerText(activeInput)) !== textBefore) {
+          showToast("输入内容已变化，优化结果未覆盖", "warn");
+          return;
+        }
+        if (optimized === sourceText) {
+          showToast("优化结果与优化前内容相同", "info");
+        }
+        runtime.writingComposer = true;
+        let writeResult;
+        try {
+          writeResult = await writeComposerTextWithFallback(optimized, activeInput);
+        } finally {
+          runtime.writingComposer = false;
+        }
+        if (writeResult.ok) {
+          const state = getThreadState(threadId);
+          state.originalText = sourceText;
+          state.optimizedText = normalizeText(readComposerText(input)) || optimized;
+          state.optimizedStyle = styleId;
+          state.mode = "optimized";
+          showToast(`已按「${preset.label}」风格优化，再次点击可还原`, "ok");
+        }
+      } catch (error) {
+        if (userCancelled) {
+          showToast("已取消本次优化，原输入未改动", "info");
+        } else if (timeout.didTimeout() || error?.name === "AbortError") {
+          showToast("优化超时", "error");
+        } else {
+          const message = collapseWs(error?.message || String(error) || "优化失败");
+          showToast(message.slice(0, 160) || "优化失败", "error");
+        }
+      } finally {
+        window.clearTimeout(slowNoticeTimer);
+        window.clearTimeout(verySlowNoticeTimer);
+        window.clearTimeout(longRequestNoticeTimer);
+        timeout.cleanup();
+        runtime.loading = false;
+        runtime.activeStyle = null;
+        runtime.abort = null;
+        refreshButtonAppearance();
       }
     } finally {
-      window.clearTimeout(slowNoticeTimer);
-      window.clearTimeout(verySlowNoticeTimer);
-      window.clearTimeout(longRequestNoticeTimer);
-      timeout.cleanup();
-      runtime.loading = false;
-      runtime.abort = null;
-      refreshButtonAppearance();
+      runtime.starting = false;
     }
   }
 
   async function runRestore() {
+    if (runtime.loading || runtime.restoring) return;
     const threadId = readActiveConversationId();
     const state = getThreadState(threadId);
     if (state.mode !== "optimized" || state.originalText == null) {
       showToast("没有可还原的原文", "warn");
       return;
     }
-    const writeResult = await writeComposerTextWithFallback(state.originalText);
-    if (writeResult.ok) {
-      clearThreadOptimized(threadId);
-      runtime.lastWrittenText = null;
-      showToast("已还原原文", "ok");
+    runtime.restoring = true;
+    runtime.writingComposer = true;
+    refreshButtonAppearance();
+    try {
+      const writeResult = await writeComposerTextWithFallback(state.originalText);
+      if (writeResult.ok) {
+        clearThreadOptimized(threadId);
+        showToast("已还原原文", "ok");
+      }
+    } finally {
+      runtime.writingComposer = false;
+      runtime.restoring = false;
       refreshButtonAppearance();
     }
   }
@@ -2006,20 +2152,42 @@ codexPlus.extension((ctx) => {
     }
   }
 
-  function onButtonClick(event) {
+  async function persistStyleSelection(styleId) {
+    await settingsReady;
+    if (loadSettings().style === styleId) return;
+    await api.setSettings({ style: styleId });
+  }
+
+  async function onButtonClick(event) {
     event.preventDefault();
     event.stopPropagation();
     if (runtime.disposed) return;
+    const styleId = normalizeStyleId(event.currentTarget?.dataset?.style);
     if (runtime.loading) {
-      cancelOptimize();
+      if (styleId === runtime.activeStyle) cancelOptimize();
       return;
     }
     const state = getThreadState();
-    if (state.mode === "optimized") {
+    if (state.mode === "optimized" && state.optimizedStyle === styleId) {
       runRestore();
       return;
     }
-    runOptimize();
+    if (runtime.persistingStyle || runtime.starting || runtime.restoring) return;
+    runtime.persistingStyle = true;
+    runtime.pendingStyle = styleId;
+    refreshButtonAppearance();
+    try {
+      await persistStyleSelection(styleId);
+    } catch (error) {
+      const message = collapseWs(error?.message || String(error) || "保存失败");
+      showToast("风格保存失败：" + message.slice(0, 120), "error");
+      return;
+    } finally {
+      runtime.persistingStyle = false;
+      runtime.pendingStyle = null;
+      refreshButtonAppearance();
+    }
+    runOptimize(styleId);
   }
 
   function onButtonContextMenu(event) {
@@ -2043,7 +2211,7 @@ codexPlus.extension((ctx) => {
     overlay.innerHTML = `
       <div class="cpo-card" role="dialog" aria-modal="true" aria-label="Prompt Optimize 非敏感设置">
         <h2>Prompt Optimize 设置</h2>
-        <p class="cpo-sub">这里只编辑非敏感参数。API Key 只能在 Codex++ 管理器中录入，保存后主 Codex 页面无法读取其明文。右键 ✨ 可再次打开本面板。</p>
+        <p class="cpo-sub">这里只编辑非敏感参数。API Key 只能在 Codex++ 管理器中录入，保存后主 Codex 页面无法读取其明文。右键任意风格按钮可再次打开本面板。</p>
         <div class="cpo-grid">
           <label>协议
             <select data-cpo="protocol">
@@ -2060,13 +2228,6 @@ codexPlus.extension((ctx) => {
           </div>
           <label>Model
             <input data-cpo="model" type="text" spellcheck="false" placeholder="gpt-4o-mini" />
-          </label>
-          <label>优化风格
-            <select data-cpo="style">
-              <option value="concise">简洁</option>
-              <option value="structured">结构化</option>
-              <option value="coding">编程</option>
-            </select>
           </label>
           <div class="cpo-prompt-block">
             <div class="cpo-prompt-head"><span>简洁 · system prompt</span><button type="button" class="cpo-linkish" data-cpo-reset="concise">恢复默认</button></div>
@@ -2095,7 +2256,6 @@ codexPlus.extension((ctx) => {
     const protocolEl = overlay.querySelector('[data-cpo="protocol"]');
     const baseUrlEl = overlay.querySelector('[data-cpo="baseUrl"]');
     const modelEl = overlay.querySelector('[data-cpo="model"]');
-    const styleEl = overlay.querySelector('[data-cpo="style"]');
     const keyStateEl = overlay.querySelector('[data-cpo="keyState"]');
     const statusEl = overlay.querySelector('[data-cpo="syncStatus"]');
     const promptEls = {
@@ -2114,7 +2274,6 @@ codexPlus.extension((ctx) => {
         protocol: protocolEl,
         baseUrl: baseUrlEl,
         model: modelEl,
-        style: styleEl,
         concise: promptEls.concise,
         structured: promptEls.structured,
         coding: promptEls.coding,
@@ -2129,7 +2288,7 @@ codexPlus.extension((ctx) => {
       settingsPanelState.dirty = true;
       setSettingsPanelStatus("有未保存修改。", "warn");
     };
-    [protocolEl, baseUrlEl, modelEl, styleEl, promptEls.concise, promptEls.structured, promptEls.coding].forEach(
+    [protocolEl, baseUrlEl, modelEl, promptEls.concise, promptEls.structured, promptEls.coding].forEach(
       (control) => {
         control.addEventListener("input", markDirty);
         control.addEventListener("change", markDirty);
@@ -2188,10 +2347,7 @@ codexPlus.extension((ctx) => {
         protocol,
         baseUrl,
         model: modelEl.value.trim() || DEFAULT_MODELS[protocol],
-        style:
-          styleEl.value === "concise" || styleEl.value === "coding" || styleEl.value === "structured"
-            ? styleEl.value
-            : "structured",
+        style: loadSettings().style,
         systemPrompts: {
           concise: promptEls.concise.value.trim() || DEFAULT_SYSTEM_PROMPTS.concise,
           structured: promptEls.structured.value.trim() || DEFAULT_SYSTEM_PROMPTS.structured,

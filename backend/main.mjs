@@ -579,7 +579,14 @@ export default ({ dataDir, emit }) => {
       jobs.set(jobId, { controller });
       void (async () => {
         try {
-          const settings = await readSettings();
+          const storedSettings = await readSettings();
+          const settings = {
+            ...storedSettings,
+            style:
+              payload?.style === "concise" || payload?.style === "coding" || payload?.style === "structured"
+                ? payload.style
+                : storedSettings.style,
+          };
           if (!settings.apiKey || !settings.baseUrl || !settings.model) {
             throw new Error("API 配置未完成");
           }

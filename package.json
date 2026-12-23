@@ -1,9 +1,9 @@
 {
   "name": "prompt-optimizer-plus",
-  "version": "2.2.0",
+  "version": "2.3.3",
   "private": true,
   "type": "module",
-  "description": "面向 Codex++ 的安全提示词优化拓展：内嵌输入栏、Windows DPAPI 密钥保护、后台 HTTPS 请求代理与多面板实时同步。",
+  "description": "面向 Codex++ 的安全提示词优化拓展：在输入栏提供简洁、结构化、编程三种风格按钮，支持优化、取消、还原，并保留 Windows DPAPI 密钥保护与后台 HTTPS 请求代理。",
   "author": "0sni0per7",
   "license": "UNLICENSED",
   "engines": {
